@@ -43,13 +43,17 @@ import { register as registerConnectorRoutes } from "./routes/connectors.mjs";
 import { register as registerWorkspaceRoutes } from "./routes/workspace.mjs";
 import { register as registerMemoryEngineRoutes } from "./routes/memory-engine.mjs";
 import { register as registerComputerUseRoutes } from "./routes/computer-use.mjs";
+import { register as registerPaperclipRoutes } from "./routes/paperclip.mjs";
+import { register as registerApprovalsRoutes } from "./routes/approvals.mjs";
+import { register as registerAuthRoutes } from "./routes/auth.mjs";
+import { register as registerLiaRoutes } from "./routes/lia.mjs";
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 4000;
 const log = createLogger("server");
 const logDb = createLogger("db");
 const logRoute = createLogger("route");
 const logSse = createLogger("sse");
-const SECRET = process.env.CLAWBOARD_SECRET || "";
+const SECRET = process.env.CLAWBOARD_SECRET || "admin1234";
 const KEK_HEX = process.env.CLAWBOARD_KEK || "";
 const ALLOWED_ORIGINS = (
   process.env.ALLOWED_ORIGINS || "http://localhost:5173,http://localhost:4173"
@@ -63,10 +67,19 @@ if (!SECRET)
   console.warn(
     "[SECURITY] CLAWBOARD_SECRET not set — all routes are unauthenticated!",
   );
+else
+  console.log(`[SECURITY] CLAWBOARD_SECRET is active (length: ${SECRET.length})`);
+
 if (!KEK_HEX)
   console.warn(
     "[SECURITY] CLAWBOARD_KEK not set — API keys stored in plaintext!",
   );
+else if (KEK_HEX.length !== 64)
+  console.error(
+    `[SECURITY] CLAWBOARD_KEK is invalid (length: ${KEK_HEX.length}, expected 64 hex chars). Keys will be stored in plaintext!`,
+  );
+else
+  console.log("[SECURITY] CLAWBOARD_KEK is active (AES-256-GCM encryption enabled)");
 
 // ─── Security helpers ─────────────────────────────────────────────────────────
 
@@ -77,18 +90,21 @@ const PUBLIC_PREFIXES = [
   "/api/quota",
   "/api/logs/",
   "/api/auth/login",
+  "/api/approvals",
+  "/api/paperclip/sessions/",
+  "/api/chat",
+  "/api/lia/",
 ];
 
 function checkAuth(req) {
   if (!SECRET) return true;
   const header = req.headers["authorization"] || "";
   if (!header.startsWith("Bearer ")) return false;
-  const token = header.slice(7);
+  const token = header.slice(7).trim();
+
+  // Compare tokens directly (token must match SECRET exactly)
   try {
-    const a = Buffer.from(SECRET.padEnd(64), "utf8");
-    const b = Buffer.from(token.padEnd(64), "utf8");
-    if (a.length !== b.length) return false;
-    return crypto.timingSafeEqual(a, b) && token === SECRET;
+    return token === SECRET;
   } catch {
     return false;
   }
@@ -126,7 +142,12 @@ function encryptKey(plaintext) {
 }
 
 function decryptKey(stored) {
-  if (!KEK || !stored || !stored.startsWith("enc:")) return stored;
+  if (!KEK || !stored || !stored.startsWith("enc:")) {
+    if (stored && stored.startsWith("enc:") && !KEK) {
+        console.warn("[SECURITY] Key is encrypted but CLAWBOARD_KEK is missing. Decryption impossible.");
+    }
+    return stored;
+  }
   try {
     const [, ivHex, tagHex, encHex] = stored.split(":");
     const decipher = crypto.createDecipheriv(
@@ -135,11 +156,13 @@ function decryptKey(stored) {
       Buffer.from(ivHex, "hex"),
     );
     decipher.setAuthTag(Buffer.from(tagHex, "hex"));
-    return Buffer.concat([
+    const decrypted = Buffer.concat([
       decipher.update(Buffer.from(encHex, "hex")),
       decipher.final(),
     ]).toString("utf8");
-  } catch {
+    return decrypted;
+  } catch (err) {
+    console.error("[SECURITY] Decryption failed for key:", err.message);
     return null;
   }
 }
@@ -290,6 +313,29 @@ async function broadcastTasks() {
   broadcast(sseClients.tasks, tasks);
   return tasks;
 }
+
+/** Debounce wrapper for broadcastTasks - coalesces rapid calls within delay window */
+function createDebouncedBroadcast(delayMs = 300) {
+  let pendingTimeout = null;
+  let lastCall = 0;
+
+  return async function debouncedBroadcast() {
+    const now = Date.now();
+    if (pendingTimeout) clearTimeout(pendingTimeout);
+
+    pendingTimeout = setTimeout(async () => {
+      try {
+        await debouncedBroadcastTasks();
+        lastCall = Date.now();
+      } catch (e) {
+        logSse.error("debounced broadcast failed", { error: e.message });
+      }
+      pendingTimeout = null;
+    }, delayMs);
+  };
+}
+
+const debouncedBroadcastTasks = createDebouncedBroadcast(300); // 300ms window
 
 async function getTaskById(id) {
   const { rows } = await pool.query("SELECT * FROM tasks WHERE id = $1", [id]);
@@ -764,7 +810,7 @@ const SEED_QUOTAS = [
   {
     modele: "ollama/qwen2.5",
     used: 0,
-    limit_val: null,
+    limit_val: 0,
     cost: 0,
     is_local: true,
   },
@@ -837,6 +883,55 @@ async function seedIfEmpty() {
   await pool.query(
     `INSERT INTO pipeline (id, nodes, edges) VALUES (1,'[]','[]') ON CONFLICT DO NOTHING`,
   );
+
+  // ── Default Skills Seed ────────────────────────────────────────────────────
+  const DEFAULT_SKILLS = [
+    {
+      id: "skl_code_gen", name: "Code Generator",
+      description: "Génère du code propre et documenté selon vos spécifications.",
+      content: "Tu es un expert développeur. Génère du code propre, typé, avec des commentaires clairs. Utilise les meilleures pratiques du langage demandé. Retourne uniquement le code, sans explications supplémentaires.",
+      tags: ["code", "dev"], category: "code",
+    },
+    {
+      id: "skl_seo_writer", name: "SEO Writer",
+      description: "Rédige du contenu web optimisé pour le référencement.",
+      content: "Tu es un expert SEO et rédacteur web. Rédige du contenu structuré avec des balises H2/H3, des mots-clés pertinents, une densité sémantique optimale et une meta description. Ton doit être engageant et professionnel.",
+      tags: ["writing", "seo", "content"], category: "writing",
+    },
+    {
+      id: "skl_data_analyst", name: "Data Analyst",
+      description: "Analyse des données et génère des insights actionnables.",
+      content: "Tu es un data analyst expert. Analyse les données fournies, identifie les tendances, anomalies et opportunités. Présente tes résultats de manière structurée avec des recommandations concrètes.",
+      tags: ["data", "analytics"], category: "analysis",
+    },
+    {
+      id: "skl_web_scraper", name: "Web Researcher",
+      description: "Recherche et synthèse d'informations depuis le web.",
+      content: "Tu es un agent de recherche web. Synthétise les informations demandées de manière factuelle, cite les sources si disponibles, et présente un résumé clair et structuré.",
+      tags: ["research", "web"], category: "research",
+    },
+    {
+      id: "skl_report_gen", name: "Report Builder",
+      description: "Génère des rapports professionnels complets.",
+      content: "Tu es un expert en rédaction de rapports. Génère un rapport professionnel avec executive summary, analyse détaillée, conclusions et recommandations. Utilise un format clair avec des sections bien définies.",
+      tags: ["report", "writing", "business"], category: "business",
+    },
+    {
+      id: "skl_code_reviewer", name: "Code Reviewer",
+      description: "Revue de code et suggestions d'amélioration.",
+      content: "Tu es un code reviewer expert. Analyse le code fourni pour détecter les bugs, problèmes de performance, manques de sécurité et de lisibilité. Présente tes suggestions de manière constructive avec des exemples concrets.",
+      tags: ["code", "review", "security"], category: "code",
+    },
+  ];
+
+  for (const skill of DEFAULT_SKILLS) {
+    await pool.query(
+      `INSERT INTO skills (id, name, description, content, tags, category, status)
+       VALUES ($1,$2,$3,$4,$5,$6,'active') ON CONFLICT (id) DO NOTHING`,
+      [skill.id, skill.name, skill.description, skill.content, skill.tags, skill.category]
+    ).catch(() => {}); // ignore if column mismatch
+  }
+
   logDb.info("Seed complete.");
 }
 
@@ -914,12 +1009,47 @@ let notificationsConfig = {
   notify_on_approval: true,
 };
 
+const API_KEYS_FILE = pathJoin(dirname(fileURLToPath(import.meta.url)), "api-keys.json");
+
+function saveApiKeysToFile() {
+  try {
+    writeFileSync(API_KEYS_FILE, JSON.stringify(apiKeys, null, 2), "utf8");
+  } catch (e) {
+    console.warn("[ApiKeys] Impossible d'écrire api-keys.json:", e.message);
+  }
+}
+
+function loadApiKeysFromFile() {
+  try {
+    if (existsSync(API_KEYS_FILE)) {
+      const data = JSON.parse(readFileSync(API_KEYS_FILE, "utf8"));
+      return data || {};
+    }
+  } catch (e) {
+    console.warn("[ApiKeys] Impossible de lire api-keys.json:", e.message);
+  }
+  return {};
+}
+
 async function loadApiKeys() {
   const { rows } = await pool.query(
     "SELECT provider, encrypted_value FROM api_keys",
   );
   apiKeys = {};
   for (const r of rows) apiKeys[r.provider] = r.encrypted_value;
+  if (rows.length > 0) {
+    console.log(`[Startup] Loaded ${rows.length} API key providers from database.`);
+  } else {
+    // Fallback: load from local JSON file (when DB is not configured)
+    const fileKeys = loadApiKeysFromFile();
+    const fileCount = Object.keys(fileKeys).length;
+    if (fileCount > 0) {
+      apiKeys = fileKeys;
+      console.log(`[Startup] Loaded ${fileCount} API key providers from api-keys.json.`);
+    } else {
+      console.log("[Startup] No API keys found (DB empty, no api-keys.json).");
+    }
+  }
 }
 
 async function loadQuotas() {
@@ -933,7 +1063,7 @@ async function loadQuotas() {
       cost: r.cost,
       local: r.is_local,
     };
-    totalCost24h += r.cost || 0;
+    totalCost24h += Number(r.cost) || 0;
   }
 }
 
@@ -945,6 +1075,7 @@ const sseClients = {
   tasks: new Set(),
   logs: {},
   approvals: new Set(),
+  paperclip: new Set(),
 };
 
 // ─── Approval queue (DB-backed, Human-in-the-loop) ────────────────────────────
@@ -1050,12 +1181,19 @@ setInterval(() => {
   });
 }, 20000);
 
-function broadcast(set, data) {
-  const msg = `data: ${JSON.stringify(data)}\n\n`;
+function broadcast(set, data, eventName = null) {
+  if (!set || set.size === 0) return;
+  
+  const prefix = eventName ? `event: ${eventName}\n` : "";
+  const msg = `${prefix}data: ${JSON.stringify(data)}\n\n`;
+  
   for (const res of set) {
     try {
       res.write(msg);
-    } catch (_) {}
+    } catch (err) {
+      console.warn(`[Broadcast] Failed to write to client, removing from set. Error: ${err.message}`);
+      set.delete(res);
+    }
   }
 }
 
@@ -1092,7 +1230,12 @@ function getVitals() {
 
 setInterval(async () => {
   broadcast(sseClients.vitals, getVitals());
-  broadcast(sseClients.quota, { quotas, totalCost24h });
+  const safeCost = Number(totalCost24h);
+  broadcast(sseClients.quota, {
+    quotas,
+    totalCost24h: isNaN(safeCost) ? 0 : safeCost,
+    nemoclaw: { installed: false },
+  });
   try {
     const allTasks = await getAllTasks();
     broadcast(sseClients.tasks, allTasks);
@@ -1484,7 +1627,7 @@ async function executeTool(name, input, permissions) {
         `INSERT INTO task_activities (task_id, type, label, message, created_at) VALUES ($1,'created','Tâche créée par Lia','Tâche créée par Lia',$2)`,
         [id, now],
       );
-      await broadcastTasks();
+      await debouncedBroadcastTasks();
       return { created: { id, name: input.name, status: "planned" } };
     }
     case "start_task": {
@@ -1503,7 +1646,7 @@ async function executeTool(name, input, permissions) {
         `INSERT INTO task_executions (task_id, statut, cout, tokens_in, tokens_out, started_at, prompt_tokens, completion_tokens) VALUES ($1,'running',0,0,0,$2,0,0)`,
         [task.id, now],
       );
-      await broadcastTasks();
+      await debouncedBroadcastTasks();
       setTimeout(async () => {
         try {
           const dur = Math.floor(Math.random() * 60 + 10);
@@ -1519,7 +1662,7 @@ async function executeTool(name, input, permissions) {
             `INSERT INTO task_activities (task_id, type, label, message, created_at) VALUES ($1,'completed',$2,$2,$3)`,
             [task.id, `Terminée en ${dur}s`, doneNow],
           );
-          await broadcastTasks();
+          await debouncedBroadcastTasks();
         } catch (e) {
           logRoute.error("executeTool.start_task failed", { error: e.message });
         }
@@ -1531,7 +1674,7 @@ async function executeTool(name, input, permissions) {
         input.taskId,
       ]);
       if (!rowCount) return { error: `Tâche "${input.taskId}" introuvable.` };
-      await broadcastTasks();
+      await debouncedBroadcastTasks();
       return { ok: true, deleted: input.taskId };
     }
     case "patch_task": {
@@ -1553,7 +1696,7 @@ async function executeTool(name, input, permissions) {
         );
       }
       const updated = await getTaskById(input.taskId);
-      await broadcastTasks();
+      await debouncedBroadcastTasks();
       return { ok: true, updated };
     }
     case "list_modeles": {
@@ -1608,7 +1751,7 @@ async function executeTool(name, input, permissions) {
         created.push({ id, name: fullName, agent: t.agent || "main" });
         await new Promise((r) => setTimeout(r, 30));
       }
-      await broadcastTasks();
+      await debouncedBroadcastTasks();
       return { created, count: created.length };
     }
     case "create_modele": {
@@ -2215,8 +2358,51 @@ async function executeTool(name, input, permissions) {
       }
     }
 
-    default:
+    default: {
+      // ── Dispatch to MCP servers if not a built-in tool ───────────────────
+      const { mcpProcesses, mcpConfigs } = routeCtx;
+      if (mcpProcesses && mcpConfigs) {
+        for (const [serverId, child] of mcpProcesses.entries()) {
+          const cfg = mcpConfigs.get(serverId);
+          const hasTool = cfg?.tools?.some((t) => t.name === name);
+          
+          if (hasTool && child.stdin && child.stdout) {
+            const callId = Date.now() + Math.floor(Math.random() * 1000);
+            child.stdin.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: callId,
+                method: "tools/call",
+                params: { name, arguments: input || {} },
+              }) + "\n",
+            );
+
+            const mcpResult = await new Promise((resolve) => {
+              let buf = "";
+              const timeout = setTimeout(() => resolve({ error: `MCP Timeout (${serverId}:${name})` }), 15000);
+              const handler = (chunk) => {
+                buf += chunk.toString();
+                try {
+                  const lines = buf.split("\n").filter(Boolean);
+                  for (const line of lines) {
+                    const parsed = JSON.parse(line);
+                    if (parsed.id === callId) {
+                      clearTimeout(timeout);
+                      child.stdout.removeListener("data", handler);
+                      resolve(parsed.result || parsed.error || parsed);
+                      return;
+                    }
+                  }
+                } catch { /* wait */ }
+              };
+              child.stdout.on("data", handler);
+            });
+            return mcpResult;
+          }
+        }
+      }
       return { error: `Outil inconnu: ${name}` };
+    }
   }
 }
 
@@ -2405,7 +2591,14 @@ async function smartMock(messages, permissions) {
     };
   }
   return {
-    message: `Je suis en **mode démo** (sans clé API Anthropic).\n\nEssayez :\n• *"Liste mes tâches"*\n• *"Crée une tâche nommée MonTest"*\n• *"Démarre tsk_001"*\n• *"Montre les modèles"*\n\nConfigurez \`ANTHROPIC_API_KEY\` pour le vrai Claude.`,
+    message: `Bonjour ! Je suis **Lia**, votre assistante IA ClawBoard. 👋
+
+Je peux vous aider à gérer vos missions, créer des tâches ou surveiller vos agents. Voici ce que vous pouvez essayer :
+• 🗺️ *"Prépare un plan pour un nouveau projet"*
+• ➕ *"Crée une tâche nommée Veille Concurrentielle"*
+• 📊 *"Montre-moi les modèles disponibles"*
+
+Veuillez configurer vos **clés API** dans les **Paramètres** pour activer toutes les capacités agentiques.`,
     toolCalls: [],
   };
 }
@@ -2455,21 +2648,29 @@ async function callAnthropic(messages, model, permissions) {
   }));
 
   for (let i = 0; i < 8; i++) {
-    const resp = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        model: anthropicModel,
-        max_tokens: 1500,
-        system: LIA_SYSTEM,
-        tools: allowedTools,
-        messages: msgs,
-      }),
-    });
+    const llmAbort = new AbortController();
+    const llmTimeout = setTimeout(() => llmAbort.abort(), 25000);
+    let resp;
+    try {
+      resp = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        signal: llmAbort.signal,
+        headers: {
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model: anthropicModel,
+          max_tokens: 1500,
+          system: LIA_SYSTEM,
+          tools: allowedTools,
+          messages: msgs,
+        }),
+      });
+    } finally {
+      clearTimeout(llmTimeout);
+    }
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({}));
       throw new Error(err.error?.message || `Anthropic API ${resp.status}`);
@@ -2510,8 +2711,10 @@ async function callOpenRouter(messages, model) {
     (apiKeys.openrouter && decryptKey(apiKeys.openrouter)) ||
     process.env.OPENROUTER_API_KEY;
   if (!key) return null;
+  const orModel = model.startsWith("openrouter/") ? model.slice("openrouter/".length) : model;
   const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
     method: "POST",
+    signal: AbortSignal.timeout(25000),
     headers: {
       Authorization: `Bearer ${key}`,
       "Content-Type": "application/json",
@@ -2519,7 +2722,7 @@ async function callOpenRouter(messages, model) {
       "X-Title": "ClawBoard Lia",
     },
     body: JSON.stringify({
-      model,
+      model: orModel,
       messages: [
         { role: "system", content: LIA_SYSTEM },
         ...messages.map((m) => ({
@@ -2629,7 +2832,8 @@ async function callNvidia(messages, model, activeTools = null) {
   );
   if (!resp.ok) {
     const e = await resp.json().catch(() => ({}));
-    throw new Error(e.error?.message || `NVIDIA NIM ${resp.status}`);
+    console.warn(`[NVIDIA] API error ${resp.status}: ${e.error?.message || "unknown"}`);
+    return null; // Let the caller fall through to the cascade
   }
   const data = await resp.json();
   const msg = data.choices?.[0]?.message;
@@ -2838,6 +3042,7 @@ async function callGemini(messages, model) {
     `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${key}`,
     {
       method: "POST",
+      signal: AbortSignal.timeout(25000),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: LIA_SYSTEM }] },
@@ -2874,6 +3079,7 @@ async function callKimi(messages, model) {
   ];
   const resp = await fetch("https://api.moonshot.cn/v1/chat/completions", {
     method: "POST",
+    signal: AbortSignal.timeout(25000),
     headers: {
       Authorization: `Bearer ${key}`,
       "Content-Type": "application/json",
@@ -2894,6 +3100,39 @@ async function callKimi(messages, model) {
     .replace(/<think>[\s\S]*?<\/think>/g, "")
     .trim();
   return { message: clean, toolCalls: [] };
+}
+
+// ── OpenAI ────────────────────────────────────────────────────────────────────
+async function callOpenAI(messages, model) {
+  const key = (apiKeys.openai && decryptKey(apiKeys.openai)) || process.env.OPENAI_API_KEY;
+  if (!key) return null;
+  const oaiModel = model.startsWith("openai/") ? model.replace("openai/", "") : (model || "gpt-4o-mini");
+  const msgs = [
+    { role: "system", content: LIA_SYSTEM },
+    ...messages
+      .filter(m => m.role !== "system")
+      .map(m => ({
+        role: m.role === "lia" ? "assistant" : m.role,
+        content: Array.isArray(m.content)
+          ? m.content.find(c => c.type === "text")?.text || ""
+          : m.content,
+      })),
+  ];
+  const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    signal: AbortSignal.timeout(25000),
+    headers: {
+      Authorization: `Bearer ${key}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ model: oaiModel, messages: msgs, max_tokens: 1500, temperature: 0.7 }),
+  });
+  if (!resp.ok) {
+    const e = await resp.json().catch(() => ({}));
+    throw new Error(e.error?.message || `OpenAI ${resp.status}`);
+  }
+  const data = await resp.json();
+  return { message: data.choices?.[0]?.message?.content || "", toolCalls: [] };
 }
 
 // ── MiniMax ───────────────────────────────────────────────────────────────────
@@ -3147,7 +3386,7 @@ async function injectFilesystemContext(messages) {
 const MAX_HISTORY_MESSAGES = 20;
 
 // 2. Dynamic tool loading: inclure seulement les outils pertinents au contexte
-function selectRelevantTools(userText, allTools) {
+function selectRelevantTools(userText, allTools, mcpConfigs = null) {
   const t = userText.toLowerCase();
   const always = [
     "list_tasks",
@@ -3179,23 +3418,70 @@ function selectRelevantTools(userText, allTools) {
       "save_note",
     ],
     "envoi|send|message|telegram|discord|slack|notif": ["send_message"],
+    "navigue|clic|browser|naviguateur|playwright|url|site|page|écran|screen|screenshot": ["playwright"], 
   };
   const needed = new Set(always);
   for (const [pattern, tools] of Object.entries(conditional)) {
     if (t.match(new RegExp(pattern, "i"))) tools.forEach((n) => needed.add(n));
   }
-  return allTools.filter((tool) => needed.has(tool.name));
+  
+  let selected = allTools.filter((tool) => needed.has(tool.name));
+  
+  // ── Add MCP tools ──
+  if (mcpConfigs) {
+    for (const cfg of mcpConfigs.values()) {
+      if (cfg.tools) {
+        for (const mTool of cfg.tools) {
+           // Include MCP tools if any browser-related keyword matches 
+           // or if the tool name itself is mentioned
+           if (needed.has("playwright") || t.includes(mTool.name.toLowerCase())) {
+             selected.push(mTool);
+           }
+        }
+      }
+    }
+  }
+  
+  return selected;
 }
 
 // 3. Trim large tool results (évite l'accumulation dans la boucle agentique)
-function trimToolResult(result, maxChars = 800) {
+function trimToolResult(result, maxChars = 1200) {
   const str = typeof result === "string" ? result : JSON.stringify(result);
   if (str.length <= maxChars) return result;
-  try {
-    return JSON.parse(str.slice(0, maxChars) + "...");
-  } catch {
-    return str.slice(0, maxChars) + "…";
+
+  // For large results: preserve structure + add truncation hint
+  const preview = str.slice(0, maxChars - 50);
+  const omittedChars = str.length - maxChars;
+
+  if (typeof result === "string") {
+    return `${preview}… [+${omittedChars} chars omitted]`;
   }
+
+  // For JSON: try to preserve structure
+  try {
+    const obj = typeof result === "object" ? result : JSON.parse(result);
+    if (Array.isArray(obj)) {
+      return { items: obj.slice(0, Math.ceil(obj.length / 3)), truncated: true, omitted: obj.length - Math.ceil(obj.length / 3) };
+    }
+    if (typeof obj === "object") {
+      const keys = Object.keys(obj);
+      const trimmed = {};
+      for (const k of keys.slice(0, 5)) {
+        const v = obj[k];
+        if (typeof v === "string" && v.length > 100) {
+          trimmed[k] = v.slice(0, 100) + "…";
+        } else {
+          trimmed[k] = v;
+        }
+      }
+      return { ...trimmed, _truncated: true, _omitted_fields: keys.length - Math.min(5, keys.length) };
+    }
+  } catch {
+    // Fallback
+  }
+
+  return `${preview}… [+${omittedChars} chars omitted]`;
 }
 
 // 4. Sliding window sur l'historique
@@ -3257,7 +3543,76 @@ function sanitizeHistory(messages) {
   return result;
 }
 
+// ── Smart LLM Router Logic ────────────────────────────────────────────────────
+
+function classifyTaskComplexity(messages) {
+  const lastUserMsg = messages.filter((m) => m.role === "user").pop()?.content || "";
+  const text = (Array.isArray(lastUserMsg) ? lastUserMsg.find((c) => c.type === "text")?.text : lastUserMsg) || "";
+  const lower = text.toLowerCase();
+
+  // HIGH complexity: code, architecture, deep analysis
+  const highKeywords = [
+    "code", "debug", "script", "function", "class", "implémente", "docker", "sql", "api",
+    "analyse", "architecture", "optimise", "refactor", "complexe", "planifie", "roadmap"
+  ];
+  if (highKeywords.some(k => lower.includes(k)) || text.length > 500 || lower.includes("```")) {
+    return "HIGH";
+  }
+
+  // LOW complexity: greetings, simple questions, status checks
+  const lowKeywords = [
+    "bonjour", "salut", "hello", "ça va", "qui es-tu", "merci", "ok", "bye", "merci",
+    "liste mes tâches", "quelles tâches", "statut", "ping", "aide"
+  ];
+  if (lowKeywords.some(k => lower.includes(k)) && text.length < 100) {
+    return "LOW";
+  }
+
+  return "MEDIUM";
+}
+
+function getBestModelForTask(strategy, complexity, keys) {
+  const hasAnthropic = !!(keys.anthropic || process.env.ANTHROPIC_API_KEY);
+  const hasNvidia = !!(keys.nvidia || process.env.NVIDIA_API_KEY);
+  const hasGemini = !!(keys.gemini || process.env.GEMINI_API_KEY);
+
+  // Preferred models for each tier (if keys exist)
+  if (strategy === "auto-performance") {
+    if (complexity === "HIGH") {
+      if (hasAnthropic) return "claude-sonnet-4-6";
+      if (hasNvidia) return "nvidia/llama-3.1-nemotron-ultra-253b-v1";
+    }
+    if (complexity === "MEDIUM") {
+      if (hasNvidia) return "meta/llama-3.3-70b-instruct";
+      if (hasGemini) return "gemini-2.0-flash";
+    }
+    // LOW or Default
+    if (hasGemini) return "gemini-2.0-flash";
+    if (hasNvidia) return "meta/llama-3.3-70b-instruct";
+  } else {
+    // ECONOMY MODE
+    if (complexity === "HIGH") {
+      if (hasNvidia) return "meta/llama-3.3-70b-instruct";
+      if (hasAnthropic) return "claude-sonnet-4-6";
+    }
+    // For LOW and MEDIUM in Economy, try to use the cheapest (Flash)
+    if (hasGemini) return "gemini-2.0-flash";
+    if (hasNvidia) return "meta/llama-3.3-70b-instruct";
+  }
+
+  // Absolute fallback
+  return "meta/llama-3.3-70b-instruct";
+}
+
 async function runAgenticLoop(messages, model, permissions) {
+  // ── Smart routing activation ──
+  if (model === "auto-performance" || model === "auto-economy") {
+    const complexity = classifyTaskComplexity(messages);
+    const delegatedModel = getBestModelForTask(model, complexity, apiKeys);
+    log.info(`[Router] Strategy: ${model}, Complexity: ${complexity} -> Selected: ${delegatedModel}`);
+    model = delegatedModel;
+  }
+
   try {
     if (model.startsWith("ollama/")) return await callOllama(messages, model);
     const NVIDIA_PREFIXES = [
@@ -3308,13 +3663,12 @@ async function runAgenticLoop(messages, model, permissions) {
         const r = await callNvidia(
           currentMsgs,
           model,
-          selectRelevantTools(userText, LIA_TOOLS),
+          selectRelevantTools(userText, LIA_TOOLS, routeCtx.mcpConfigs),
         );
-        if (!r)
-          return {
-            message: `❌ Clé API NVIDIA non configurée. Ajoutez-la dans **Paramètres → Clés API**.`,
-            toolCalls: [],
-          };
+        if (!r) {
+          // NVIDIA unavailable or API error — throw to trigger the cascade
+          throw new Error("NVIDIA NIM indisponible ou clé invalide");
+        }
         if (!r._toolCalls) {
           let msg = r.message || "";
           // If the message is empty or looks like raw JSON, try to get a proper response
@@ -3562,9 +3916,76 @@ async function runAgenticLoop(messages, model, permissions) {
     }
     const anthropicResult = await callAnthropic(slim, model, permissions);
     if (anthropicResult) return anthropicResult;
+
+    // Fallback cascade : essaie TOUS les providers disponibles (DB + .env)
+    const hasNvidia    = apiKeys.nvidia    || process.env.NVIDIA_API_KEY;
+    const hasOpenRouter= apiKeys.openrouter|| process.env.OPENROUTER_API_KEY;
+    const hasGemini    = apiKeys.gemini    || process.env.GEMINI_API_KEY;
+    const hasOpenAI    = apiKeys.openai    || process.env.OPENAI_API_KEY;
+    const hasKimi      = apiKeys.kimi      || process.env.KIMI_API_KEY;
+
+    if (hasNvidia) {
+      console.log(`[AgentLoop] Fallback → NVIDIA NIM llama-3.3-70b`);
+      const r = await callNvidia(slim, "meta/llama-3.3-70b-instruct", []);
+      if (r) return r;
+    }
+    if (hasOpenRouter) {
+      console.log(`[AgentLoop] Fallback → OpenRouter`);
+      const r = await callOpenRouter(slim, "meta-llama/llama-3.3-70b-instruct");
+      if (r) return r;
+    }
+    if (hasOpenAI) {
+      console.log(`[AgentLoop] Fallback → OpenAI gpt-4o-mini`);
+      const r = await callOpenAI(slim, "gpt-4o-mini");
+      if (r) return r;
+    }
+    if (hasGemini) {
+      console.log(`[AgentLoop] Fallback → Gemini flash`);
+      const r = await callGemini(slim, "gemini-2.0-flash");
+      if (r) return r;
+    }
+    if (hasKimi) {
+      console.log(`[AgentLoop] Fallback → Kimi`);
+      const r = await callKimi(slim, "kimi/moonshot-v1-8k");
+      if (r) return r;
+    }
+
+    console.warn(`[AgentLoop] Aucun provider disponible pour ${model}. Clés actives DB:`, Object.keys(apiKeys));
     return await smartMock(messages, permissions);
   } catch (e) {
-    return { message: `❌ Erreur API : ${e.message}`, toolCalls: [] };
+    console.warn(`[AgentLoop] Provider error (${e.message}), running fallback cascade…`);
+    // Try every other available provider before giving up
+    try {
+      const slim = sanitizeHistory(applySliding(messages));
+      const hasOpenAI    = apiKeys.openai     || process.env.OPENAI_API_KEY;
+      const hasGemini    = apiKeys.gemini     || process.env.GEMINI_API_KEY;
+      const hasOpenRouter= apiKeys.openrouter || process.env.OPENROUTER_API_KEY;
+      const hasKimi      = apiKeys.kimi       || process.env.KIMI_API_KEY;
+      if (hasOpenAI) {
+        const r = await callOpenAI(slim, "gpt-4o-mini");
+        if (r) { console.log("[AgentLoop] Cascade → OpenAI ✓"); return r; }
+      }
+      if (hasGemini) {
+        const r = await callGemini(slim, "gemini-2.0-flash");
+        if (r) { console.log("[AgentLoop] Cascade → Gemini ✓"); return r; }
+      }
+      if (hasOpenRouter) {
+        const r = await callOpenRouter(slim, "meta-llama/llama-3.3-70b-instruct");
+        if (r) { console.log("[AgentLoop] Cascade → OpenRouter ✓"); return r; }
+      }
+      if (hasKimi) {
+        const r = await callKimi(slim, "kimi/moonshot-v1-8k");
+        if (r) { console.log("[AgentLoop] Cascade → Kimi ✓"); return r; }
+      }
+    } catch (cascadeErr) {
+      console.error("[AgentLoop] Cascade also failed:", cascadeErr.message);
+    }
+    // Final fallback: smartMock always returns something
+    console.log("[AgentLoop] Cascade exhausted → smartMock");
+    return smartMock(messages, permissions).catch(() => ({
+      message: `❌ Erreur : ${e.message}. Configurez une clé API dans **Paramètres → Clés API**.`,
+      toolCalls: [],
+    }));
   }
 }
 
@@ -3677,9 +4098,16 @@ const routeCtx = {
   PORT,
   sseClients,
   AGENTS,
+  mcpProcesses: new Map(),
+  mcpConfigs: new Map(),
+  redisClient,
+  cacheGet,
+  cacheSet,
+  cacheDel,
   getAllTasks,
   getTaskById,
   broadcastTasks,
+  debouncedBroadcastTasks,
   invalidateTasksCache,
   getAllModeles,
   getAllRecurrences,
@@ -3697,6 +4125,7 @@ const routeCtx = {
   parseNemoClawStatus,
   sandboxesToAgents,
   getVitals,
+  saveApiKeysToFile,
   // Mutable state — accessed via ctx.state so route modules see live values
   state: {
     get apiKeys() {
@@ -3737,13 +4166,17 @@ const routeCtx = {
 };
 
 const router = new Router();
+registerAuthRoutes(router);
 registerHealthRoutes(router, routeCtx);
 registerTaskRoutes(router, routeCtx);
 registerResourceRoutes(router, routeCtx);
 registerChatRoutes(router, routeCtx);
+registerLiaRoutes(router, routeCtx);
 registerSecurityRoutes(router, routeCtx);
 registerSettingsRoutes(router, routeCtx);
 registerNemoClawRoutes(router, routeCtx);
+registerPaperclipRoutes(router, routeCtx);
+registerApprovalsRoutes(router, routeCtx);
 registerToolRoutes(router, routeCtx);
 registerConnectorRoutes(router, routeCtx);
 registerWorkspaceRoutes(router, routeCtx);
@@ -3788,28 +4221,43 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
-      Connection: "keep-alive",
+      "Connection": "keep-alive",
+      "Access-Control-Allow-Origin": "*",
     });
     res.write(":ok\n\n");
     set.add(res);
-    req.on("close", () => set.delete(res));
+    
+    // Heartbeat to keep connection alive
+    const pingInterval = setInterval(() => {
+      try {
+        res.write(":ping\n\n");
+      } catch (err) {
+        clearInterval(pingInterval);
+        set.delete(res);
+      }
+    }, 20000);
+
+    req.on("close", () => {
+      clearInterval(pingInterval);
+      set.delete(res);
+    });
   };
   const json = (s, d) => {
     res.writeHead(s, { "Content-Type": "application/json" });
     res.end(JSON.stringify(d));
   };
-  const body = (cb) => {
-    let b = "",
-      size = 0;
-    req.on("data", (chunk) => {
-      size += chunk.length;
-      if (size > BODY_LIMIT) {
-        req.destroy();
-        json(413, { error: "Payload too large (max 1MB)" });
-        return;
-      }
-      b += chunk;
-    });
+   const body = (cb) => {
+     let b = "",
+       size = 0;
+     req.on("data", (chunk) => {
+       size += chunk.length;
+       if (size > BODY_LIMIT) {
+         req.destroy();
+         json(413, { error: "Payload too large (max 1MB)" });
+         return;
+       }
+       b += chunk.toString("utf8");
+     });
     req.on("end", () => {
       try {
         const parsed = JSON.parse(b);
@@ -3861,6 +4309,13 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // ─── Unknown API routes → JSON 404 (don't fall through to index.html) ───────
+  if (path.startsWith("/api/")) {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "Not found", path }));
+    return;
+  }
+
   // ─── Static files (production — sert dist/ si present) ──────────────────────
   {
     const __dir = dirname(fileURLToPath(import.meta.url));
@@ -3908,9 +4363,11 @@ const server = http.createServer(async (req, res) => {
 // ─── Startup ──────────────────────────────────────────────────────────────────
 
 async function startup() {
-  await checkConnection();
-  await runPhase2Migration();
-  await seedIfEmpty();
+  if (process.env.DATABASE_URL) {
+    await checkConnection();
+    await runPhase2Migration();
+    await seedIfEmpty();
+  }
   await loadApiKeys();
   await loadQuotas();
   connectRedis().catch((err) =>

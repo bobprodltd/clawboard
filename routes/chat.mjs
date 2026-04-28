@@ -46,7 +46,12 @@ async function generatePlan(userMessage, ctx) {
       { role: "system", content: PLAN_SYSTEM },
       { role: "user", content: userMessage },
     ];
-    const result = await runAgenticLoop(planMessages, "claude-sonnet-4-6", {});
+    const apiKeys = ctx.state.apiKeys || {};
+    let model = "claude-sonnet-4-6";
+    if (!apiKeys.anthropic && apiKeys.nvidia) {
+        model = "meta/llama-3.3-70b-instruct";
+    }
+    const result = await runAgenticLoop(planMessages, model, {});
     const text = result?.message || "";
     // Try to parse JSON from response
     const jsonMatch = text.match(/\{[\s\S]*\}/);
@@ -477,6 +482,7 @@ export function register(router, ctx) {
     pool,
     getAllSkills,
     broadcastTasks,
+    debouncedBroadcastTasks,
     sanitizeObject,
   } = ctx;
 
@@ -487,10 +493,42 @@ export function register(router, ctx) {
       try {
         const {
           messages = [],
-          model = "claude-sonnet-4-6",
           permissions = {},
+          preInstructions,
         } = b;
-        const result = await runAgenticLoop(messages, model, permissions);
+
+        // Build effective messages array — inject system prompt if provided
+        let effectiveMessages = messages;
+        if (preInstructions && typeof preInstructions === "string" && preInstructions.trim()) {
+          // Prepend system message only if not already present
+          const hasSystem = messages.some(m => m.role === "system");
+          if (!hasSystem) {
+            effectiveMessages = [
+              { role: "system", content: preInstructions.trim() },
+              ...messages,
+            ];
+          }
+        }
+
+        let model = b.model;
+        const apiKeys = ctx.state.apiKeys || {};
+        if (!model || model === "claude-sonnet-4-6") {
+            const hasAnthropic  = apiKeys.anthropic   || process.env.ANTHROPIC_API_KEY;
+            const hasNvidia     = apiKeys.nvidia       || process.env.NVIDIA_API_KEY;
+            const hasOpenRouter = apiKeys.openrouter   || process.env.OPENROUTER_API_KEY;
+            const hasGemini     = apiKeys.gemini       || process.env.GEMINI_API_KEY;
+            if (!hasAnthropic && hasNvidia) {
+                model = "meta/llama-3.3-70b-instruct";
+            } else if (!hasAnthropic && hasOpenRouter) {
+                model = "openrouter/meta-llama/llama-3.3-70b-instruct";
+            } else if (!hasAnthropic && hasGemini) {
+                model = "gemini-2.0-flash";
+            } else {
+                model = "claude-sonnet-4-6";
+            }
+        }
+
+        const result = await runAgenticLoop(effectiveMessages, model, permissions);
         json(200, result);
       } catch (err) {
         json(500, { error: err.message });
@@ -504,10 +542,22 @@ export function register(router, ctx) {
     body(async (b) => {
       const {
         messages = [],
-        model = "claude-sonnet-4-6",
         permissions = {},
         executionMode = "auto",
       } = b;
+
+      // Determine model based on available keys
+      let model = b.model;
+      const apiKeys = ctx.state.apiKeys || {};
+      
+      if (!model || model === "claude-sonnet-4-6") {
+          if (!apiKeys.anthropic && apiKeys.nvidia) {
+              model = "meta/llama-3.3-70b-instruct";
+          } else {
+              model = "claude-sonnet-4-6";
+          }
+      }
+
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
@@ -760,7 +810,7 @@ export function register(router, ctx) {
           await new Promise((r) => setTimeout(r, 30));
         }
 
-        await broadcastTasks?.();
+        await debouncedBroadcastTasks?.();
         json(200, {
           ok: true,
           created: results.filter((r) => r.ok).length,
