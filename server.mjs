@@ -326,7 +326,7 @@ function createDebouncedBroadcast(delayMs = 300) {
 
     pendingTimeout = setTimeout(async () => {
       try {
-        await debouncedBroadcastTasks();
+        await broadcastTasks();
         lastCall = Date.now();
       } catch (e) {
         logSse.error("debounced broadcast failed", { error: e.message });
@@ -1628,7 +1628,9 @@ async function executeTool(name, input, permissions) {
         `INSERT INTO task_activities (task_id, type, label, message, created_at) VALUES ($1,'created','Tâche créée par Lia','Tâche créée par Lia',$2)`,
         [id, now],
       );
-      await debouncedBroadcastTasks();
+      const verify = await pool.query("SELECT count(*)::int AS n FROM tasks").catch(e => ({ rows: [{ n: -1, err: e.message }] }));
+      console.log(`[create_task] inserted ${id}, total rows=${verify.rows[0]?.n}`);
+      await broadcastTasks().catch(e => console.error("broadcast failed", e.message));
       return { created: { id, name: input.name, status: "planned" } };
     }
     case "start_task": {
