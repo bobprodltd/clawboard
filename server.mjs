@@ -94,6 +94,7 @@ const PUBLIC_PREFIXES = [
   "/api/paperclip/sessions/",
   "/api/chat",
   "/api/lia/",
+  "/api/nemoclaw/status",
 ];
 
 function checkAuth(req) {
