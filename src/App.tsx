@@ -10,7 +10,6 @@ import {
   BrowserRouter as Router,
   Routes,
   Route,
-  Link,
   useLocation,
   useNavigate,
 } from "react-router-dom";
@@ -104,12 +103,22 @@ const CoworkModule = lazy(() =>
     default: m.CoworkModule,
   })),
 );
-import { AgentChat } from "./components/AgentChat";
+const PaperclipModule = lazy(() =>
+  import("./components/PaperclipModule").then((m) => ({
+    default: m.PaperclipModule,
+  })),
+);
+const PlaygroundModule = lazy(() =>
+  import("./components/PlaygroundModule").then((m) => ({
+    default: m.PlaygroundModule,
+  })),
+);
+import { LiaPanel, LiaToggleButton } from "./components/LiaPanel";
+import { LiaProvider, useLia, ROUTE_AGENT, AGENT_COLORS } from "./hooks/useLia";
 import { useSSE } from "./hooks/useSSE";
 import {
   TerminalSquare,
   LayoutDashboard,
-  ShieldCheck,
   Globe,
   Network,
   BrainCircuit,
@@ -118,13 +127,15 @@ import {
   LogOut,
   Palette,
   CalendarClock,
-  MessageSquare,
   MapIcon,
-  Terminal,
   Menu,
   Plug,
   HardDrive,
   Layers,
+  Cpu,
+  FlaskConical,
+  BookOpen,
+  ShieldAlert,
 } from "lucide-react";
 import "./index.css";
 import { GlobalChatProvider } from "./hooks/useGlobalChat";
@@ -512,6 +523,22 @@ const PageContent = () => {
             }
           />
           <Route
+            path="/paperclip"
+            element={
+              <EB label="Paperclip">
+                <PaperclipModule />
+              </EB>
+            }
+          />
+          <Route
+            path="/playground"
+            element={
+              <EB label="Playground">
+                <PlaygroundModule />
+              </EB>
+            }
+          />
+          <Route
             path="/settings"
             element={
               <EB label="Paramètres">
@@ -537,20 +564,158 @@ const NavLink = ({
   tourId?: string;
 }) => {
   const location = useLocation();
+  const navigate = useNavigate();
+  const { agents } = useLia();
   const isActive =
     location.pathname === to ||
     (to !== "/" && location.pathname.startsWith(to));
+
+  // Agent lié à cette route (pour afficher le statut Lia)
+  const agentId = ROUTE_AGENT[to];
+  const agentState = agentId ? agents[agentId] : null;
+  const agentColor = agentId ? AGENT_COLORS[agentId] : null;
+  const isLiaActive = agentState && (agentState.status === "thinking" || agentState.status === "active");
+
   return (
     <li>
-      <Link
-        to={to}
+      <button
+        type="button"
+        onClick={() => navigate(to)}
+        data-tour={tourId}
         className={`nav-link ${isActive ? "active" : ""}`}
-        {...(tourId ? { "data-tour": tourId } : {})}
+        style={{
+          width: "100%",
+          background: "none",
+          border: isActive ? undefined : "none",
+          cursor: "pointer",
+          textAlign: "left",
+          font: "inherit",
+          ...(isLiaActive ? { borderLeft: `2px solid ${agentColor}`, paddingLeft: "calc(14px - 2px)" } : {}),
+        }}
       >
         <Icon size={20} />
-        <span>{children}</span>
-      </Link>
+        <span style={{ flex: 1 }}>{children}</span>
+        {isLiaActive && (
+          <span
+            title={`Lia · ${agentId} actif`}
+            style={{
+              width: 7, height: 7,
+              borderRadius: "50%",
+              background: agentColor ?? "#22d3ee",
+              boxShadow: `0 0 6px ${agentColor}`,
+              animation: "liaPulse 1.2s ease-in-out infinite",
+              flexShrink: 0,
+            }}
+          />
+        )}
+        {agentState && agentState.unread > 0 && !isActive && (
+          <span style={{
+            background: agentColor ?? "#22d3ee",
+            color: "#000", fontSize: 9, fontWeight: 800,
+            borderRadius: "50%", width: 14, height: 14,
+            display: "flex", alignItems: "center", justifyContent: "center",
+            flexShrink: 0,
+          }}>
+            {agentState.unread > 9 ? "9+" : agentState.unread}
+          </span>
+        )}
+      </button>
     </li>
+  );
+};
+
+/** Bouton Lia intégré dans la sidebar — design nav-link cohérent */
+const LiaSidebarButton = () => {
+  const { isOpen: liaOpen, togglePanel, agents, loading } = useLia();
+  const unread = Object.values(agents).reduce((s, a) => s + a.unread, 0);
+  const hasActive = loading || Object.values(agents).some(
+    (a) => a.status === "thinking" || a.status === "active",
+  );
+
+  return (
+    <button
+      type="button"
+      onClick={togglePanel}
+      title={liaOpen ? "Fermer Lia" : "Ouvrir Lia"}
+      className="nav-link"
+      style={{
+        width: "100%",
+        background: liaOpen
+          ? "linear-gradient(90deg, rgba(34,211,238,0.12), rgba(139,92,246,0.12))"
+          : hasActive
+          ? "rgba(34,211,238,0.06)"
+          : "none",
+        border: liaOpen
+          ? "1px solid rgba(34,211,238,0.3)"
+          : hasActive
+          ? "1px solid rgba(34,211,238,0.15)"
+          : "none",
+        cursor: "pointer",
+        textAlign: "left",
+        font: "inherit",
+        marginBottom: 6,
+        color: liaOpen
+          ? "#22d3ee"
+          : hasActive
+          ? "rgba(34,211,238,0.85)"
+          : "var(--text-secondary)",
+        position: "relative",
+      }}
+    >
+      {/* Sparkle icon with pulse when active */}
+      <span style={{
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        width: 20,
+        height: 20,
+        borderRadius: "50%",
+        background: liaOpen
+          ? "linear-gradient(135deg, #22d3ee33, #8b5cf633)"
+          : hasActive
+          ? "rgba(34,211,238,0.1)"
+          : "rgba(139,92,246,0.1)",
+        border: `1px solid ${liaOpen ? "rgba(34,211,238,0.4)" : hasActive ? "rgba(34,211,238,0.25)" : "rgba(139,92,246,0.2)"}`,
+        boxShadow: hasActive ? "0 0 8px rgba(34,211,238,0.3)" : liaOpen ? "0 0 12px rgba(34,211,238,0.2)" : "none",
+        animation: hasActive ? "liaPulse 1.5s ease-in-out infinite" : "none",
+        flexShrink: 0,
+      }}>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M12 2L15.09 8.26L22 9.27L17 14.14L18.18 21.02L12 17.77L5.82 21.02L7 14.14L2 9.27L8.91 8.26L12 2Z" />
+        </svg>
+      </span>
+      <span style={{ flex: 1, fontWeight: liaOpen || hasActive ? 600 : 500 }}>
+        Lia
+      </span>
+      {unread > 0 && (
+        <span style={{
+          background: "#22d3ee",
+          color: "#000",
+          fontSize: 9,
+          fontWeight: 800,
+          borderRadius: "50%",
+          width: 14,
+          height: 14,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}>
+          {unread > 9 ? "9+" : unread}
+        </span>
+      )}
+      {hasActive && !unread && (
+        <span style={{
+          width: 6,
+          height: 6,
+          borderRadius: "50%",
+          background: "#22d3ee",
+          boxShadow: "0 0 6px #22d3ee",
+          animation: "liaPulse 1.2s ease-in-out infinite",
+          flexShrink: 0,
+        }} />
+      )}
+    </button>
   );
 };
 
@@ -580,41 +745,38 @@ const Sidebar = ({
         </div>
         <ul className="nav-links">
           <NavLink to="/" icon={LayoutDashboard} tourId="nav-dashboard">
-            Tableau de bord
+            Cockpit
+          </NavLink>
+          <NavLink to="/playground" icon={FlaskConical} tourId="nav-playground">
+            Playground
+          </NavLink>
+          <NavLink to="/paperclip" icon={Cpu} tourId="nav-paperclip">
+            Paperclip
           </NavLink>
           <NavLink to="/tasks" icon={TerminalSquare} tourId="nav-tasks">
-            Tâches
+            Missions
+          </NavLink>
+          <NavLink to="/cowork" icon={Layers} tourId="nav-cowork">
+            Cowork
+          </NavLink>
+          <NavLink to="/agents" icon={Network} tourId="nav-agents">
+            Équipage
+          </NavLink>
+          <NavLink to="/memory" icon={BookOpen} tourId="nav-memory">
+            Savoir
+          </NavLink>
+          <NavLink to="/security" icon={ShieldAlert} tourId="nav-security">
+            Audit & Sécurité
           </NavLink>
           <NavLink to="/scheduler" icon={CalendarClock} tourId="nav-scheduler">
             Planificateur
           </NavLink>
-          <NavLink to="/security" icon={ShieldCheck} tourId="nav-security">
-            Sécurité & Scan
-          </NavLink>
-          <NavLink
-            to="/collaborations"
-            icon={Globe}
-            tourId="nav-collaborations"
-          >
-            Collaborations
-          </NavLink>
-          <NavLink to="/agents" icon={Network} tourId="nav-agents">
-            Agents Hierarchy
-          </NavLink>
-          <NavLink to="/memory" icon={BrainCircuit} tourId="nav-memory">
-            Mémoire (QMD)
-          </NavLink>
-          <NavLink to="/devtools" icon={Terminal}>
-            Outils & Logs
-          </NavLink>
           <NavLink to="/integrations" icon={Plug} tourId="nav-integrations">
-            Connecteurs & Skills
-          </NavLink>
-          <NavLink to="/cowork" icon={Layers} tourId="nav-cowork">
-            Cowork Agent
+            Connecteurs
           </NavLink>
         </ul>
         <div className="sidebar-footer">
+          <LiaSidebarButton />
           <NavLink to="/settings" icon={Settings} tourId="nav-settings">
             Paramètres
           </NavLink>
@@ -724,6 +886,7 @@ const AppShell = ({
   const location = useLocation();
   const [tourRun, setTourRun] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  // Lia state est géré via LiaContext (LiaPanel lit isOpen directement)
   const user = readUser();
   const displayName = user?.displayName ?? "Admin";
   const avatarSeed = encodeURIComponent(user?.username ?? "Admin");
@@ -760,14 +923,11 @@ const AppShell = ({
         <header className="topbar glass-panel">
           <h1>Bienvenue sur ClawBoard</h1>
           <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+            {/* ── Lia toggle ──────────────────────────────────── */}
+            <LiaToggleButton />
+
             {/* ── Quick-access buttons ─────────────────────────── */}
             {[
-              {
-                to: "/chat",
-                icon: MessageSquare,
-                label: "Chat Lia",
-                color: "#8b5cf6",
-              },
               {
                 to: "/workspace",
                 icon: HardDrive,
@@ -916,7 +1076,7 @@ const AppShell = ({
 
         <PageContent />
       </main>
-      <AgentChat pageContext={getPageContext(location.pathname)} />
+      <LiaPanel pageContext={getPageContext(location.pathname)} />
     </div>
   );
 };
@@ -926,6 +1086,17 @@ const App = () => {
   const [authenticated, setAuthenticated] = useState<boolean>(() =>
     Boolean(localStorage.getItem("clawboard-token")),
   );
+
+  // Listen for auth expiry events from apiFetch (401 responses)
+  useEffect(() => {
+    const handleAuthExpired = () => {
+      localStorage.removeItem('clawboard-token');
+      localStorage.removeItem('clawboard-user');
+      setAuthenticated(false);
+    };
+    window.addEventListener('clawboard:auth-expired', handleAuthExpired);
+    return () => window.removeEventListener('clawboard:auth-expired', handleAuthExpired);
+  }, []);
 
   if (!authenticated) {
     return (
@@ -939,11 +1110,13 @@ const App = () => {
     <Router>
       <ToastProvider>
         <GlobalChatProvider>
-          <AppShell
-            theme={theme}
-            setTheme={setTheme}
-            onLogout={() => setAuthenticated(false)}
-          />
+          <LiaProvider>
+            <AppShell
+              theme={theme}
+              setTheme={setTheme}
+              onLogout={() => setAuthenticated(false)}
+            />
+          </LiaProvider>
         </GlobalChatProvider>
       </ToastProvider>
     </Router>

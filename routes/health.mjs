@@ -62,12 +62,16 @@ export function register(router, ctx) {
     res.write(`data: ${JSON.stringify(ctx.getVitals())}\n\n`);
   });
 
-  // GET /api/quota (SSE)
+  // GET /api/quota (SSE) — live cost + NemoClaw status
   router.get("/api/quota", ({ sse, res }) => {
     sse(ctx.sseClients.quota);
-    res.write(
-      `data: ${JSON.stringify({ quotas: ctx.state.quotas, totalCost24h: ctx.state.totalCost24h })}\n\n`,
-    );
+    const safeCost = Number(ctx.state.totalCost24h);
+    const payload = {
+      quotas: ctx.state.quotas,
+      totalCost24h: isNaN(safeCost) ? 0 : safeCost,
+      nemoclaw: ctx.state.nemoStatus || { installed: false },
+    };
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
   });
 
   // GET /api/health/probes
@@ -121,8 +125,12 @@ export function register(router, ctx) {
           const headers = { "Content-Type": "application/json" };
           const auth = p.authHeader();
           if (auth) {
-            const [k, v] = auth.split(": ");
-            headers[k] = v;
+            if (auth.startsWith("Bearer ")) {
+              headers["Authorization"] = auth;
+            } else {
+              const idx = auth.indexOf(": ");
+              if (idx > 0) headers[auth.slice(0, idx)] = auth.slice(idx + 2);
+            }
           }
           const r = await fetch(p.url, {
             headers,
